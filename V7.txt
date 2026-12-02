@@ -1,0 +1,242 @@
+//@version=6
+strategy("NIFTY Retest Scalper V7 - Early + Retest (INDEX BACKTEST ONLY)", overlay=true,
+     initial_capital=20000,
+     currency=currency.INR,
+     pyramiding=0,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1,
+     process_orders_on_close=true)
+
+// IMPORTANT:
+// This strategy backtests NIFTY INDEX points, NOT CE/PE option premium.
+// riskPerTrade/dailyLossLimit are reference controls on chart-point P&L only.
+// Do not connect to live orders. Option sizing, broker fills, charges, slippage,
+// and broker-side daily loss lock must be implemented and verified separately.
+
+//==================================================
+// 1. SETTINGS
+//==================================================
+riskPerTrade = input.float(500, "Planned Risk (₹ - reference only)", minval=100)
+dailyLossLimit = input.float(1000, "Daily Loss Limit (₹ - chart P&L proxy only)", minval=100)
+manualStop = input.bool(false, "Manual Kill Switch")
+
+sessionInput = input.session("0920-1445", "Trading Session (IST)")
+breakoutLength = input.int(5, "Breakout Lookback", minval=2, maxval=20)
+retestWindow = input.int(5, "Retest Must Occur Within Bars", minval=1, maxval=15)
+atrLength = input.int(14, "ATR Length", minval=2)
+retestTolerance = input.float(0.15, "Retest Tolerance (ATR)", minval=0.01, step=0.05)
+stopATR = input.float(1.0, "Reference Stop (ATR)", minval=0.2, step=0.1)
+targetATR = input.float(1.5, "Reference Target (ATR)", minval=0.2, step=0.1)
+
+// V7 changes: permit a confirmed strong breakout entry, but reject chasing an
+// over-extended candle. Retest entry remains available as a second setup type.
+allowEarlyBreakout = input.bool(true, "Allow Strong Breakout Entry")
+maxExtensionATR = input.float(0.80, "Max Entry Extension From EMA 9 (ATR)", minval=0.1, step=0.1)
+minBodyATR = input.float(0.25, "Minimum Signal Candle Body (ATR)", minval=0.05, step=0.05)
+
+rsiLen = input.int(14, "RSI Length")
+callRSI = input.int(55, "CALL RSI Minimum", minval=50, maxval=80)
+putRSI = input.int(45, "PUT RSI Maximum", minval=20, maxval=50)
+adxLen = input.int(14, "DI Length")
+adxSmooth = input.int(14, "ADX Smoothing")
+minADX = input.float(18, "Minimum ADX", minval=5)
+useTrendFailureExit = input.bool(true, "Exit On EMA 9/21 Trend Failure")
+showDashboard = input.bool(true, "Show Debug Dashboard")
+
+//==================================================
+// 2. INDICATORS
+//==================================================
+ema9 = ta.ema(close, 9)
+ema21 = ta.ema(close, 21)
+ema50 = ta.ema(close, 50)
+vwapValue = ta.vwap(hlc3)
+rsiValue = ta.rsi(close, rsiLen)
+atrValue = ta.atr(atrLength)
+[plusDI, minusDI, adxValue] = ta.dmi(adxLen, adxSmooth)
+
+plot(ema9, "EMA 9", color=color.lime, linewidth=2)
+plot(ema21, "EMA 21", color=color.orange, linewidth=2)
+plot(ema50, "EMA 50", color=color.blue)
+plot(vwapValue, "VWAP", color=color.purple)
+
+//==================================================
+// 3. SESSION, TIMEFRAME & DAILY RESET
+//==================================================
+isOneMinute = timeframe.isminutes and timeframe.multiplier == 1
+inSession = not na(time(timeframe.period, sessionInput, "Asia/Kolkata"))
+newDay = timeframe.change("D")
+
+var int tradesToday = 0
+var float dayStartNetProfit = 0.0
+if newDay
+    tradesToday := 0
+    dayStartNetProfit := strategy.netprofit
+
+// This P&L is the strategy's simulated NIFTY index P&L, not option P&L in rupees.
+dayPnL = strategy.netprofit + strategy.openprofit - dayStartNetProfit
+dailyLossHit = dayPnL <= -dailyLossLimit
+
+//==================================================
+// 4. TREND & MOMENTUM FILTERS
+//==================================================
+bullTrend = ema9 > ema21 and ema21 > ema50 and close > vwapValue
+bearTrend = ema9 < ema21 and ema21 < ema50 and close < vwapValue
+bullMomentum = rsiValue >= callRSI and plusDI > minusDI
+bearMomentum = rsiValue <= putRSI and minusDI > plusDI
+trendStrong = adxValue >= minADX
+
+bullCandle = close > open and (close - open) >= atrValue * minBodyATR
+bearCandle = close < open and (open - close) >= atrValue * minBodyATR
+notOverextendedCall = close - ema9 <= atrValue * maxExtensionATR
+notOverextendedPut = ema9 - close <= atrValue * maxExtensionATR
+
+//==================================================
+// 5. BREAKOUT DETECTION
+//==================================================
+priorHigh = ta.highest(high[1], breakoutLength)
+priorLow = ta.lowest(low[1], breakoutLength)
+
+bullBreakout = close > priorHigh and bullTrend and bullMomentum and trendStrong and bullCandle
+bearBreakout = close < priorLow and bearTrend and bearMomentum and trendStrong and bearCandle
+
+var bool waitingCallRetest = false
+var bool waitingPutRetest = false
+var float callLevel = na
+var float putLevel = na
+var int callBreakBar = na
+var int putBreakBar = na
+
+if newDay
+    waitingCallRetest := false
+    waitingPutRetest := false
+    callLevel := na
+    putLevel := na
+    callBreakBar := na
+    putBreakBar := na
+
+if waitingCallRetest and bar_index - callBreakBar > retestWindow
+    waitingCallRetest := false
+if waitingPutRetest and bar_index - putBreakBar > retestWindow
+    waitingPutRetest := false
+
+if waitingCallRetest and close < callLevel - atrValue * retestTolerance
+    waitingCallRetest := false
+if waitingPutRetest and close > putLevel + atrValue * retestTolerance
+    waitingPutRetest := false
+
+// Save fresh breakout levels. The breakout can be entered immediately if strong
+// and not extended; otherwise wait for a retest confirmation.
+if barstate.isconfirmed and bullBreakout
+    waitingCallRetest := true
+    waitingPutRetest := false
+    callLevel := priorHigh
+    callBreakBar := bar_index
+
+if barstate.isconfirmed and bearBreakout
+    waitingPutRetest := true
+    waitingCallRetest := false
+    putLevel := priorLow
+    putBreakBar := bar_index
+
+//==================================================
+// 6. EARLY BREAKOUT + RETEST CONFIRMATION
+//==================================================
+callRetest = waitingCallRetest and bar_index > callBreakBar and
+     low <= callLevel + atrValue * retestTolerance and
+     close > callLevel and close > open and bullTrend and bullMomentum and trendStrong
+
+putRetest = waitingPutRetest and bar_index > putBreakBar and
+     high >= putLevel - atrValue * retestTolerance and
+     close < putLevel and close < open and bearTrend and bearMomentum and trendStrong
+
+// Early breakout entry addresses delayed signals, but only on a confirmed bar
+// with momentum and a non-extended close. Avoid entering the same bar as a retest.
+earlyCall = allowEarlyBreakout and bullBreakout and notOverextendedCall
+nearlyPut = allowEarlyBreakout and bearBreakout and notOverextendedPut
+
+canEnter = isOneMinute and inSession and not manualStop and not dailyLossHit and
+     strategy.position_size == 0
+
+callSignal = canEnter and barstate.isconfirmed and (earlyCall or callRetest)
+putSignal = canEnter and barstate.isconfirmed and (nearlyPut or putRetest)
+
+//==================================================
+// 7. ORDERS & EXITS (INDEX-POINT SIMULATION)
+//==================================================
+var float activeStop = na
+var float activeTarget = na
+
+if callSignal
+    activeStop := close - atrValue * stopATR
+    activeTarget := close + atrValue * targetATR
+    strategy.entry("CALL", strategy.long,
+         alert_message="{\"system\":\"NIFTY_V7\",\"signal\":\"CALL\",\"mode\":\"PAPER_ONLY\"}")
+    strategy.exit("CALL Exit", from_entry="CALL", stop=activeStop, limit=activeTarget)
+    tradesToday += 1
+    waitingCallRetest := false
+    waitingPutRetest := false
+
+if putSignal
+    activeStop := close + atrValue * stopATR
+    activeTarget := close - atrValue * targetATR
+    strategy.entry("PUT", strategy.short,
+         alert_message="{\"system\":\"NIFTY_V7\",\"signal\":\"PUT\",\"mode\":\"PAPER_ONLY\"}")
+    strategy.exit("PUT Exit", from_entry="PUT", stop=activeStop, limit=activeTarget)
+    tradesToday += 1
+    waitingCallRetest := false
+    waitingPutRetest := false
+
+if strategy.position_size > 0 and not na(activeStop)
+    strategy.exit("CALL Exit", from_entry="CALL", stop=activeStop, limit=activeTarget)
+if strategy.position_size < 0 and not na(activeStop)
+    strategy.exit("PUT Exit", from_entry="PUT", stop=activeStop, limit=activeTarget)
+
+// Optional momentum-failure exit to reduce the time spent in a weakening move.
+// This is a backtest rule and may still exit late or whipsaw in sideways markets.
+if useTrendFailureExit and strategy.position_size > 0 and barstate.isconfirmed and ta.crossunder(ema9, ema21)
+    strategy.close("CALL", comment="EMA Trend Failure")
+if useTrendFailureExit and strategy.position_size < 0 and barstate.isconfirmed and ta.crossover(ema9, ema21)
+    strategy.close("PUT", comment="EMA Trend Failure")
+
+//==================================================
+// 8. VISUAL SIGNALS
+//==================================================
+plot(waitingCallRetest ? callLevel : na, "CALL Retest Level", color=color.new(color.green, 25), style=plot.style_linebr)
+plot(waitingPutRetest ? putLevel : na, "PUT Retest Level", color=color.new(color.red, 25), style=plot.style_linebr)
+
+plotshape(callSignal and earlyCall, title="V7 Early CALL", text="CALL\nBREAKOUT", style=shape.labelup,
+     location=location.belowbar, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+plotshape(callSignal and not earlyCall, title="V7 CALL Retest", text="CALL\nRETEST", style=shape.labelup,
+     location=location.belowbar, color=color.new(color.teal, 0), textcolor=color.white, size=size.small)
+plotshape(putSignal and nearlyPut, title="V7 Early PUT", text="PUT\nBREAKOUT", style=shape.labeldown,
+     location=location.abovebar, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+plotshape(putSignal and not nearlyPut, title="V7 PUT Retest", text="PUT\nRETEST", style=shape.labeldown,
+     location=location.abovebar, color=color.new(color.maroon, 0), textcolor=color.white, size=size.small)
+
+//==================================================
+// 9. DEBUG DASHBOARD
+//==================================================
+var table dash = table.new(position.top_right, 2, 9, border_width=1)
+trendText = bullTrend ? "BULLISH" : bearTrend ? "BEARISH" : "NEUTRAL"
+setupText = waitingCallRetest ? "WAIT CALL RETEST" : waitingPutRetest ? "WAIT PUT RETEST" : "WAIT BREAKOUT"
+statusText = not isOneMinute ? "SELECT 1M" : manualStop ? "MANUAL STOP" : not inSession ? "OUT OF SESSION" : dailyLossHit ? "DAILY LOSS LIMIT*" : "ACTIVE"
+
+if barstate.islast and showDashboard
+    table.cell(dash, 0, 0, "NIFTY V7")
+    table.cell(dash, 1, 0, "EARLY + RETEST")
+    table.cell(dash, 0, 1, "Trend")
+    table.cell(dash, 1, 1, trendText)
+    table.cell(dash, 0, 2, "ADX / RSI")
+    table.cell(dash, 1, 2, str.tostring(adxValue, "#.0") + " / " + str.tostring(rsiValue, "#.0"))
+    table.cell(dash, 0, 3, "Setup")
+    table.cell(dash, 1, 3, setupText)
+    table.cell(dash, 0, 4, "Entries")
+    table.cell(dash, 1, 4, str.tostring(tradesToday) + " / UNLIMITED")
+    table.cell(dash, 0, 5, "Chart P&L*")
+    table.cell(dash, 1, 5, str.tostring(dayPnL, "#.##"))
+    table.cell(dash, 0, 6, "Daily Stop*")
+    table.cell(dash, 1, 6, dailyLossHit ? "TRIGGERED" : "NOT TRIGGERED")
+    table.cell(dash, 0, 7, "Status")
+    table.cell(dash, 1, 7, statusText)
+    table.cell(dash, 0, 8, "P&L Note")
+    table.cell(dash, 1, 8, "INDEX POINTS, NOT OPTIONS")
